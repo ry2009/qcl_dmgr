@@ -1,5 +1,6 @@
 import os
 import sys
+import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -9,9 +10,9 @@ from torch_geometric.nn import (
     global_mean_pool,
     global_add_pool,
     global_max_pool,
-    TransformerConv,
     GATv2Conv,
 )
+from torch_geometric.utils import softmax
 from torch_geometric.loader import DataLoader
 import matplotlib.pyplot as plt
 from sklearn.metrics import r2_score
@@ -422,8 +423,98 @@ class AdvancedDeltaMLModel(torch.nn.Module):
         return out.squeeze(-1)
 
 
+class PhysicsAttentionConv(MessagePassing):
+    """Multi-head attention with additive TRE/entropy biases on the logits."""
+
+    def __init__(self, in_channels, out_channels, edge_dim, heads=4, dropout=0.2):
+        super().__init__(aggr="add", node_dim=0)
+        if out_channels % heads != 0:
+            raise ValueError("out_channels must be divisible by the number of heads.")
+        self.heads = heads
+        self.out_channels = out_channels // heads
+        self.edge_dim = edge_dim
+        self.dropout = dropout
+        self.scale = self.out_channels ** -0.5
+
+        self.lin_q = nn.Linear(in_channels, out_channels, bias=False)
+        self.lin_k = nn.Linear(in_channels, out_channels, bias=False)
+        self.lin_v = nn.Linear(in_channels, out_channels, bias=False)
+        self.out_proj = nn.Linear(out_channels, out_channels, bias=False)
+        self.edge_lin = (
+            nn.Linear(edge_dim, out_channels, bias=False) if edge_dim and edge_dim > 0 else None
+        )
+
+        self.bias_tre = nn.Parameter(torch.zeros(heads))
+        self.bias_entropy = nn.Parameter(torch.zeros(heads))
+
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        nn.init.xavier_uniform_(self.lin_q.weight)
+        nn.init.xavier_uniform_(self.lin_k.weight)
+        nn.init.xavier_uniform_(self.lin_v.weight)
+        if self.out_proj is not None:
+            nn.init.xavier_uniform_(self.out_proj.weight)
+        if self.edge_lin is not None:
+            nn.init.xavier_uniform_(self.edge_lin.weight)
+        nn.init.zeros_(self.bias_tre)
+        nn.init.zeros_(self.bias_entropy)
+
+    def forward(self, x, edge_index, edge_attr=None, tre_edge=None, entropy_edge=None):
+        if edge_index.numel() == 0:
+            return x
+
+        q = self.lin_q(x).view(-1, self.heads, self.out_channels)
+        k = self.lin_k(x).view(-1, self.heads, self.out_channels)
+        v = self.lin_v(x).view(-1, self.heads, self.out_channels)
+
+        if edge_attr is not None and self.edge_lin is not None:
+            edge_feat = self.edge_lin(edge_attr).view(-1, self.heads, self.out_channels)
+        else:
+            edge_feat = None
+
+        out = self.propagate(
+            edge_index,
+            q=q,
+            k=k,
+            v=v,
+            edge_feat=edge_feat,
+            tre_edge=tre_edge,
+            entropy_edge=entropy_edge,
+        )
+        out = out.view(-1, self.heads * self.out_channels)
+        return self.out_proj(out)
+
+    def message(
+        self,
+        q_i,
+        k_j,
+        v_j,
+        edge_feat,
+        tre_edge,
+        entropy_edge,
+        index,
+        ptr,
+        size_i,
+    ):
+        attn_logits = (q_i * k_j).sum(dim=-1) * self.scale
+        if tre_edge is not None:
+            attn_logits = attn_logits + self.bias_tre.view(1, -1) * tre_edge.unsqueeze(-1)
+        if entropy_edge is not None:
+            attn_logits = attn_logits + self.bias_entropy.view(1, -1) * entropy_edge.unsqueeze(-1)
+
+        alpha = softmax(attn_logits, index, ptr, size_i)
+        alpha = F.dropout(alpha, p=self.dropout, training=self.training)
+
+        msg = v_j
+        if edge_feat is not None:
+            msg = msg + edge_feat
+
+        return msg * alpha.unsqueeze(-1)
+
+
 class HybridAttentionBlock(nn.Module):
-    """Multi-head attention block mixing transformer-style and edge-aware GNN updates."""
+    """Multi-head attention block mixing physics-aware attention and edge-aware GNN updates."""
 
     def __init__(self, hidden_dim, edge_dim, global_dim, heads=4, dropout=0.2):
         super().__init__()
@@ -431,13 +522,12 @@ class HybridAttentionBlock(nn.Module):
             raise ValueError("hidden_dim must be divisible by number of heads.")
         self.edge_dim = edge_dim
         out_channels = hidden_dim // heads
-        self.transformer = TransformerConv(
+        self.transformer = PhysicsAttentionConv(
             hidden_dim,
-            out_channels,
+            hidden_dim,
+            edge_dim=edge_dim,
             heads=heads,
-            edge_dim=edge_dim if edge_dim and edge_dim > 0 else None,
             dropout=dropout,
-            beta=True,
         )
         self.gat = GATv2Conv(
             hidden_dim,
@@ -469,7 +559,24 @@ class HybridAttentionBlock(nn.Module):
             edge_attr = torch.zeros(
                 (edge_index.size(1), self.edge_dim), device=device, dtype=x.dtype
             )
-        trans = self.transformer(x, edge_index, edge_attr)
+        tre_edge = None
+        if global_feature.size(-1) > 0:
+            node_log_tre = global_feature[:, 0]
+            node_log_tre = node_log_tre.index_select(0, batch)
+            row, col = edge_index
+            tre_edge = 0.5 * (node_log_tre[row] + node_log_tre[col])
+
+        entropy_edge = None
+        if edge_attr is not None and edge_attr.numel() > 0:
+            entropy_edge = edge_attr[:, 0]
+
+        trans = self.transformer(
+            x,
+            edge_index,
+            edge_attr=edge_attr,
+            tre_edge=tre_edge,
+            entropy_edge=entropy_edge,
+        )
         gat = self.gat(x, edge_index, edge_attr)
         fused = torch.cat([x, trans, gat], dim=-1)
         fused = self.fusion(fused)
