@@ -162,7 +162,7 @@ class ImprovedDMRGProcessor:
                             s1_simple_matches.append((idx, val))
                 
                 if not s1_simple_matches:
-                    raise ValueError(f"Could not extract single-site entropy from {self.file_path}")
+                    self._approximate_single_site_entropy()
             
             # Initialize two-site entropy matrix
             self.s2 = np.zeros((self.num_orbitals, self.num_orbitals))
@@ -221,6 +221,14 @@ class ImprovedDMRGProcessor:
         except Exception as e:
             print(f"Error parsing {self.file_path}: {e}")
             raise
+
+    def _approximate_single_site_entropy(self):
+        """Create a heuristic approximation for missing single-site entropies."""
+        occ = np.array(self.occupations, dtype=np.float32) / 2.0
+        base = occ * (1 - occ) + 1e-3
+        scaled = base / base.max()
+        self.s1 = (scaled * 0.1).tolist()
+        print(f"Approximate single-site entropies for {self.file_path}")
     
     def to_pyg_data(self):
         """
@@ -231,24 +239,28 @@ class ImprovedDMRGProcessor:
                  and the correlation energy as target.
         """
         # Build node features: [single_site_entropy, normalized_occupation]
-        normalized_occupations = np.array(self.occupations, dtype=np.float32) / 2.0  # Normalize to [0, 1]
+        normalized_occupations = np.array(self.occupations, dtype=np.float32) / 2.0
         s1_array = np.array(self.s1, dtype=np.float32)
-        
-        # Stack features as columns [entropy, occupation]
-        x = torch.tensor(np.stack([s1_array, normalized_occupations], axis=1), dtype=torch.float)
+        indices = np.arange(self.num_orbitals, dtype=np.float32)
+        norm_indices = indices / max(1, self.num_orbitals - 1)
+
+        node_features = np.stack([s1_array, normalized_occupations, norm_indices], axis=1)
+        x = torch.tensor(node_features, dtype=torch.float)
         
         # Build edge list using mutual information matrix
         edge_list = []
         edge_features = []
-        
+
+        max_distance = max(1, self.num_orbitals - 1)
         for i in range(self.num_orbitals):
             for j in range(i+1, self.num_orbitals):
                 if self.mutual_info[i, j] > self.mi_threshold:
-                    # Add both directions for an undirected graph
+                    distance = abs(i - j) / max_distance
+                    feature = [self.mutual_info[i, j], distance]
                     edge_list.append([i, j])
-                    edge_features.append([self.mutual_info[i, j]])
+                    edge_features.append(feature)
                     edge_list.append([j, i])
-                    edge_features.append([self.mutual_info[i, j]])
+                    edge_features.append(feature)
         
         if len(edge_list) > 0:
             edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
@@ -258,9 +270,9 @@ class ImprovedDMRGProcessor:
             edge_index = torch.zeros((2, 0), dtype=torch.long)
             edge_attr = torch.zeros((0, 1), dtype=torch.float)
         
-        # Global features: truncation error (log scale often works better)
-        log_tre = np.log10(max(self.truncation_error, 1e-15))  # Avoid log(0)
-        global_feature = torch.tensor([[log_tre]], dtype=torch.float)
+        # Global features: include log10(TRE) and raw TRE
+        log_tre = np.log10(max(self.truncation_error, 1e-15))
+        global_feature = torch.tensor([[log_tre, self.truncation_error]], dtype=torch.float)
         
         # Target: correlation energy (to be replaced with delta energy for Δ-ML)
         y = torch.tensor([self.correlation_energy], dtype=torch.float)

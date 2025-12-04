@@ -36,7 +36,8 @@ from advanced_delta_ml_model import (
     plot_training_curves, 
     plot_predictions,
     save_results,
-    filter_dataset_by_orbital_size
+    filter_dataset_by_orbital_size,
+    apply_normalization
 )
 
 #######################################################
@@ -356,15 +357,18 @@ def run_custom_hamiltonian_experiment():
     
     # Create normalizer and split train/val
     print("\n2. Preparing data for model training...")
-    normalizer = FeatureNormalizer(train_dataset)
+    raw_train = [train_dataset[i] for i in range(len(train_dataset))]
+    raw_test = [test_dataset[i] for i in range(len(test_dataset))]
+    normalizer = FeatureNormalizer(raw_train)
+    normalizer.print_stats()
     
     # Apply normalization
-    normalized_train = normalizer.transform(train_dataset)
-    normalized_test = normalizer.transform(test_dataset)
+    normalized_train = apply_normalization(raw_train, normalizer)
+    normalized_test = apply_normalization(raw_test, normalizer)
     
     # Split train/val
-    val_size = int(len(normalized_train) * PARAMETERS['val_ratio'])
-    indices = torch.randperm(len(normalized_train))
+    val_size = max(1, int(len(normalized_train) * PARAMETERS['val_ratio']))
+    indices = torch.randperm(len(normalized_train)).tolist()
     train_indices = indices[val_size:]
     val_indices = indices[:val_size]
     
@@ -378,7 +382,7 @@ def run_custom_hamiltonian_experiment():
     sample = normalized_train[0]
     node_dim = sample.x.shape[1]
     edge_dim = sample.edge_attr.shape[1]
-    global_dim = sample.global_feature.shape[1]
+    global_dim = sample.global_feature.shape[-1]
     
     print(f"Feature dimensions: node={node_dim}, edge={edge_dim}, global={global_dim}")
     
@@ -450,7 +454,9 @@ def run_custom_hamiltonian_experiment():
         scheduler=scheduler,
         n_epochs=PARAMETERS['max_epochs'],
         patience=PARAMETERS['early_stopping'],
-        output_dir=PARAMETERS['output_dir']
+        output_dir=PARAMETERS['output_dir'],
+        normalizer=normalizer,
+        verbose=True
     )
     
     # Plot training curves

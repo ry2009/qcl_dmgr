@@ -19,7 +19,7 @@ OUTPUT_DIR = "orbital_scaling_results"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # Define the system sizes to test (from our dataset analysis)
-SYSTEM_SIZES = [22, 26, 32, 40, 44]
+SYSTEM_SIZES = [22, 26, 32, 40, 44, 48, 56, 64, 70]
 
 # Dictionary to store timing data
 timing_data = {

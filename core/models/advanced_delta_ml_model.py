@@ -1,9 +1,17 @@
 import os
+import sys
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import MessagePassing, global_mean_pool, global_add_pool
+from torch_geometric.nn import (
+    MessagePassing,
+    global_mean_pool,
+    global_add_pool,
+    global_max_pool,
+    TransformerConv,
+    GATv2Conv,
+)
 from torch_geometric.loader import DataLoader
 import matplotlib.pyplot as plt
 from sklearn.metrics import r2_score
@@ -17,7 +25,14 @@ import copy
 import random
 import argparse  # Added for command line argument support
 
-from improved_dmrg_processor import ImprovedDMRGProcessor, DeltaMLDataset
+try:
+    from core.processors.improved_dmrg_processor import ImprovedDMRGProcessor, DeltaMLDataset
+except ModuleNotFoundError:
+    CURRENT_DIR = os.path.dirname(__file__)
+    REPO_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, "..", ".."))
+    if REPO_ROOT not in sys.path:
+        sys.path.insert(0, REPO_ROOT)
+    from core.processors.improved_dmrg_processor import ImprovedDMRGProcessor, DeltaMLDataset
 
 # Add timing utilities
 class TimingTracker:
@@ -177,53 +192,51 @@ class TimingTracker:
 timing_tracker = TimingTracker()
 
 class FeatureNormalizer:
-    """Normalize node, edge, and global features."""
-    
+    """Normalize node, edge, global, and target features."""
+
     def __init__(self, dataset):
-        """Initialize the normalizer with a dataset."""
-        # Extract all features
+        """Initialize the normalizer with a dataset (list of Data objects)."""
         x = torch.cat([data.x for data in dataset], dim=0)
         edge_attr = torch.cat([data.edge_attr for data in dataset], dim=0)
         global_feature = torch.cat([data.global_feature for data in dataset], dim=0)
-        
-        # Compute means and standard deviations
+        targets = torch.cat([data.y.view(-1, 1) for data in dataset], dim=0)
+
         self.node_mean = x.mean(dim=0)
-        self.node_std = x.std(dim=0) + 1e-6  # Add small epsilon to avoid division by zero
-        
+        self.node_std = x.std(dim=0) + 1e-6
+
         self.edge_mean = edge_attr.mean(dim=0)
         self.edge_std = edge_attr.std(dim=0) + 1e-6
-        
+
         self.global_mean = global_feature.mean(dim=0)
         self.global_std = global_feature.std(dim=0) + 1e-6
-        
-        # For target normalization
-        targets = torch.tensor([data.y for data in dataset])
+
         self.target_mean = targets.mean().item()
         self.target_std = targets.std().item() + 1e-6
-        
+
     def transform(self, data):
-        """Normalize the features of a data object."""
-        # Normalize node features
+        """Normalize node/edge/global features in-place."""
         data.x = (data.x - self.node_mean) / self.node_std
-        
-        # Normalize edge features
         data.edge_attr = (data.edge_attr - self.edge_mean) / self.edge_std
-        
-        # Normalize global features
         data.global_feature = (data.global_feature - self.global_mean) / self.global_std
-        
         return data
-    
+
     def normalize_target(self, target):
-        """Normalize a target value."""
+        """Normalize a target tensor."""
+        if isinstance(target, torch.Tensor):
+            mean = torch.tensor(self.target_mean, dtype=target.dtype, device=target.device)
+            std = torch.tensor(self.target_std, dtype=target.dtype, device=target.device)
+            return (target - mean) / std
         return (target - self.target_mean) / self.target_std
-    
+
     def denormalize_target(self, normalized_target):
-        """Denormalize a normalized target value."""
+        """Inverse transform for target tensor."""
+        if isinstance(normalized_target, torch.Tensor):
+            mean = torch.tensor(self.target_mean, dtype=normalized_target.dtype, device=normalized_target.device)
+            std = torch.tensor(self.target_std, dtype=normalized_target.dtype, device=normalized_target.device)
+            return normalized_target * std + mean
         return normalized_target * self.target_std + self.target_mean
-    
+
     def print_stats(self):
-        """Print the normalization statistics."""
         print("Fitted normalizer:")
         print(f"  Node mean: {self.node_mean}")
         print(f"  Node std: {self.node_std}")
@@ -233,6 +246,16 @@ class FeatureNormalizer:
         print(f"  Target std: {self.target_std}")
         print(f"  Global mean: {self.global_mean}")
         print(f"  Global std: {self.global_std}")
+
+
+def apply_normalization(dataset, normalizer):
+    """Normalize features and targets for every data object."""
+    normalized = []
+    for data in dataset:
+        data = normalizer.transform(data)
+        data.y = normalizer.normalize_target(data.y)
+        normalized.append(data)
+    return normalized
 
 
 class DeltaMessagePassing(MessagePassing):
@@ -291,6 +314,29 @@ class DeltaMessagePassing(MessagePassing):
         return out
 
 
+class SimpleMessagePassing(nn.Module):
+    """Single message-passing layer mimicking the paper's identity functions."""
+
+    def __init__(self, node_dim, edge_dim):
+        super().__init__()
+        self.node_dim = node_dim
+        self.edge_dim = edge_dim
+        self.out_dim = node_dim * 2 + edge_dim
+
+    def forward(self, x, edge_index, edge_attr):
+        if edge_index.numel() == 0:
+            return x.new_zeros((x.size(0), self.out_dim))
+        if edge_attr is None or edge_attr.numel() == 0:
+            edge_attr = x.new_zeros((edge_index.size(1), self.edge_dim))
+        row, col = edge_index
+        messages = torch.cat([x[row], x[col], edge_attr], dim=-1)
+        aggr = x.new_zeros((x.size(0), self.out_dim))
+        aggr.index_add_(0, col, messages)
+        counts = torch.bincount(col, minlength=x.size(0)).clamp(min=1).to(x.dtype).unsqueeze(-1)
+        aggr = aggr / counts
+        return aggr
+
+
 class AdvancedDeltaMLModel(torch.nn.Module):
     """
     Advanced Graph Neural Network for Δ-ML energy prediction.
@@ -298,7 +344,7 @@ class AdvancedDeltaMLModel(torch.nn.Module):
     and global feature integration.
     """
     
-    def __init__(self, node_dim, edge_dim, global_dim, hidden_dim=64, n_layers=3, dropout=0.3):
+    def __init__(self, node_dim, edge_dim, global_dim, hidden_dim=64, n_layers=3, dropout=0.3, use_residual=False):
         """
         Initialize the Δ-ML model.
         
@@ -316,6 +362,7 @@ class AdvancedDeltaMLModel(torch.nn.Module):
         self.edge_dim = edge_dim
         self.global_dim = global_dim
         self.hidden_dim = hidden_dim
+        self.use_residual = use_residual
         
         # Message passing layers
         self.mp_layers = nn.ModuleList()
@@ -350,9 +397,11 @@ class AdvancedDeltaMLModel(torch.nn.Module):
         batch = data.batch
         
         # Apply message passing layers
-        for i, mp_layer in enumerate(self.mp_layers):
-            x = mp_layer(x, edge_index, edge_attr, global_feature, batch)
-            x = self.dropout(x)
+        for mp_layer in self.mp_layers:
+            updated = mp_layer(x, edge_index, edge_attr, global_feature, batch)
+            if self.use_residual and updated.shape == x.shape:
+                updated = updated + x
+            x = self.dropout(updated)
         
         # Global pooling (mean of node features)
         pooled = global_mean_pool(x, batch)
@@ -371,6 +420,211 @@ class AdvancedDeltaMLModel(torch.nn.Module):
         out = self.readout_mlp(out)
         
         return out.squeeze(-1)
+
+
+class HybridAttentionBlock(nn.Module):
+    """Multi-head attention block mixing transformer-style and edge-aware GNN updates."""
+
+    def __init__(self, hidden_dim, edge_dim, global_dim, heads=4, dropout=0.2):
+        super().__init__()
+        if hidden_dim % heads != 0:
+            raise ValueError("hidden_dim must be divisible by number of heads.")
+        self.edge_dim = edge_dim
+        out_channels = hidden_dim // heads
+        self.transformer = TransformerConv(
+            hidden_dim,
+            out_channels,
+            heads=heads,
+            edge_dim=edge_dim if edge_dim and edge_dim > 0 else None,
+            dropout=dropout,
+            beta=True,
+        )
+        self.gat = GATv2Conv(
+            hidden_dim,
+            out_channels,
+            heads=heads,
+            edge_dim=edge_dim if edge_dim and edge_dim > 0 else None,
+            dropout=dropout,
+        )
+        self.fusion = nn.Sequential(
+            nn.Linear(hidden_dim * 3, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.global_gate = nn.Sequential(
+            nn.Linear(global_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Sigmoid(),
+        )
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x, edge_index, edge_attr, global_feature, batch):
+        if edge_index is None or edge_index.numel() == 0:
+            return x
+        if edge_attr is None and self.edge_dim and self.edge_dim > 0:
+            device = x.device
+            edge_attr = torch.zeros(
+                (edge_index.size(1), self.edge_dim), device=device, dtype=x.dtype
+            )
+        trans = self.transformer(x, edge_index, edge_attr)
+        gat = self.gat(x, edge_index, edge_attr)
+        fused = torch.cat([x, trans, gat], dim=-1)
+        fused = self.fusion(fused)
+        expanded_global = global_feature.index_select(0, batch)
+        gate = self.global_gate(expanded_global)
+        fused = fused * gate
+        return self.norm(x + self.dropout(fused))
+
+
+class HybridDeltaMLModel(nn.Module):
+    """Higher-capacity architecture mixing attention blocks with multi-scale pooling."""
+
+    def __init__(
+        self,
+        node_dim,
+        edge_dim,
+        global_dim,
+        hidden_dim=128,
+        num_layers=4,
+        heads=4,
+        dropout=0.2,
+    ):
+        super().__init__()
+        if hidden_dim % heads != 0:
+            raise ValueError("hidden_dim must be divisible by number of heads.")
+        self.edge_dim = edge_dim
+        self.node_encoder = nn.Sequential(
+            nn.Linear(node_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        self.blocks = nn.ModuleList(
+            [
+                HybridAttentionBlock(
+                    hidden_dim,
+                    edge_dim,
+                    global_dim,
+                    heads=heads,
+                    dropout=dropout,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.context_mlp = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+        )
+        self.global_encoder = nn.Sequential(
+            nn.Linear(global_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        self.fusion_proj = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+        )
+        self.fusion_gate = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.Sigmoid(),
+        )
+        self.readout = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.LayerNorm(hidden_dim // 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+
+    def forward(self, data):
+        x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
+        batch = data.batch
+        global_feature = data.global_feature
+
+        x = self.node_encoder(x)
+        for block in self.blocks:
+            x = block(x, edge_index, edge_attr, global_feature, batch)
+
+        pooled_mean = global_mean_pool(x, batch)
+        pooled_add = global_add_pool(x, batch)
+        graph_repr = self.context_mlp(torch.cat([pooled_mean, pooled_add], dim=-1))
+
+        global_repr = self.global_encoder(global_feature)
+        if global_repr.size(0) != graph_repr.size(0):
+            global_repr = global_repr.repeat(graph_repr.size(0), 1)
+
+        fusion_inp = torch.cat([graph_repr, global_repr], dim=-1)
+        fused = self.fusion_proj(fusion_inp)
+        gate = self.fusion_gate(fusion_inp)
+        fused = fused * gate
+        out = self.readout(fused)
+        return out.squeeze(-1)
+
+
+class SimpleDeltaMLModel(nn.Module):
+    """Minimal MPGNN + MLP baseline mirroring the original paper."""
+
+    def __init__(self, node_dim, edge_dim, global_dim, hidden_dim=64, dropout=0.1):
+        super().__init__()
+        self.msg_layer = SimpleMessagePassing(node_dim, edge_dim)
+        self.norm = nn.LayerNorm(self.msg_layer.out_dim)
+        self.dropout = nn.Dropout(dropout)
+        self.global_dim = global_dim
+        self.readout = nn.Sequential(
+            nn.Linear(self.msg_layer.out_dim + global_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+
+    def forward(self, data):
+        x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
+        global_feature = data.global_feature
+        batch = data.batch
+
+        messages = self.msg_layer(x, edge_index, edge_attr)
+        messages = self.dropout(self.norm(messages))
+        pooled = global_mean_pool(messages, batch)
+
+        expanded_global = global_feature
+        if expanded_global.dim() == 1:
+            expanded_global = expanded_global.unsqueeze(0)
+        if pooled.size(0) != expanded_global.size(0):
+            expanded_global = expanded_global.repeat(pooled.size(0), 1)
+
+        out = torch.cat([pooled, expanded_global], dim=-1)
+        out = self.readout(out)
+        return out.squeeze(-1)
+
+
+class TREOnlyModel(nn.Module):
+    """Baseline that uses only global truncation-error features."""
+
+    def __init__(self, global_dim, hidden_dim=64, dropout=0.1):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(global_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+
+    def forward(self, data):
+        global_feature = data.global_feature
+        if global_feature.dim() == 1:
+            global_feature = global_feature.unsqueeze(0)
+        if global_feature.size(0) != data.y.size(0):
+            global_feature = global_feature.repeat(data.y.size(0), 1)
+        return self.mlp(global_feature).squeeze(-1)
 
 
 def train_epoch(model, data_loader, optimizer, criterion, device):
@@ -458,7 +712,9 @@ def validate(model, data_loader, criterion, device, normalizer):
     return metrics, all_preds, all_targets
 
 
-def train_model(model, train_loader, val_loader, optimizer, criterion, device, scheduler=None, n_epochs=100, patience=10, output_dir=None):
+def train_model(model, train_loader, val_loader, optimizer, criterion, device,
+                scheduler=None, n_epochs=100, patience=10, output_dir=None,
+                normalizer=None, verbose=True):
     """Train the model."""
     # Initialize variables
     best_val_loss = float('inf')
@@ -471,21 +727,23 @@ def train_model(model, train_loader, val_loader, optimizer, criterion, device, s
         'val_rmse': [],
         'val_mae': [],
         'val_r2': [],
-        'learning_rates': []
+        'learning_rates': [],
+        'epoch_times': []
     }
-    
-    # Create normalizer for validation
-    normalizer = None
-    for data in val_loader.dataset:
-        if hasattr(data, 'y'):
-            normalizer = FeatureNormalizer(val_loader.dataset)
-            break
-    
+
+    if normalizer is None:
+        raise ValueError("A fitted FeatureNormalizer must be provided for validation.")
+
     # Start timing for total training time
     start_time = time.time()
-    
+
+    if verbose:
+        print(f"Beginning training loop: max_epochs={n_epochs}, patience={patience}, "
+              f"{len(train_loader)} batches/epoch")
+
     # Train for n_epochs
-    for epoch in range(n_epochs):
+    for epoch in range(1, n_epochs + 1):
+        epoch_start = time.time()
         # Train for one epoch
         train_loss = train_epoch(model, train_loader, optimizer, criterion, device)
         
@@ -503,13 +761,19 @@ def train_model(model, train_loader, val_loader, optimizer, criterion, device, s
         history['val_mae'].append(val_metrics['mae'])
         history['val_r2'].append(val_metrics['r2'])
         history['learning_rates'].append(optimizer.param_groups[0]['lr'])
+        epoch_time = time.time() - epoch_start
+        history['epoch_times'].append(epoch_time)
         
         # Print progress
-        print(f"Epoch {epoch+1}/{n_epochs} - "
-              f"Train Loss: {train_loss:.6f}, "
-              f"Val Loss: {val_metrics['loss']:.6f}, "
-              f"Val RMSE: {val_metrics['rmse']:.6f}, "
-              f"LR: {optimizer.param_groups[0]['lr']:.6f}")
+        if verbose:
+            elapsed = time.time() - start_time
+            print(f"[Epoch {epoch:03d}/{n_epochs}] "
+                  f"train={train_loss:.5f}  "
+                  f"val={val_metrics['loss']:.5f}  "
+                  f"rmse={val_metrics['rmse']:.5f}  "
+                  f"lr={optimizer.param_groups[0]['lr']:.2e}  "
+                  f"Δt={epoch_time:.1f}s  elapsed={elapsed/60:.1f}min",
+                  flush=True)
         
         # Check if this is the best model so far
         if val_metrics['loss'] < best_val_loss:
@@ -956,6 +1220,10 @@ def main():
                         help='Hidden dimension for model layers')
     parser.add_argument('--num_layers', type=int, default=3,
                         help='Number of message passing layers')
+    parser.add_argument('--use_residual', action='store_true',
+                        help='Enable residual connections between message passing layers')
+    parser.add_argument('--model_variant', choices=['advanced', 'simple', 'tre', 'hybrid'], default='advanced',
+                        help='Choose between the advanced residual GNN or the simple MPGNN baseline')
     
     # Training settings
     parser.add_argument('--batch_size', type=int, default=4,
@@ -997,6 +1265,8 @@ def main():
         # Model settings
         'hidden_dim': args.hidden_dim,
         'num_layers': args.num_layers,
+        'use_residual': args.use_residual,
+        'model_variant': args.model_variant,
         
         # Training settings
         'batch_size': args.batch_size,
@@ -1065,8 +1335,11 @@ def main():
         print(f"Filtered test dataset: {len(test_dataset)} examples")
 
     # Extract orbital counts from datasets
-    train_orbital_counts = extract_orbital_counts(full_train_dataset)
-    test_orbital_counts = extract_orbital_counts(test_dataset)
+    raw_train_list = [full_train_dataset[i] for i in range(len(full_train_dataset))]
+    raw_test_list = [test_dataset[i] for i in range(len(test_dataset))]
+
+    train_orbital_counts = extract_orbital_counts(raw_train_list)
+    test_orbital_counts = extract_orbital_counts(raw_test_list)
     
     # Track average orbital counts
     avg_train_orbitals = sum(train_orbital_counts) / len(train_orbital_counts) if train_orbital_counts else 0
@@ -1079,20 +1352,11 @@ def main():
     print(f"Average orbital count in test set: {avg_test_orbitals:.2f}")
 
     # Create feature normalizer and normalize the full training dataset
-    normalizer = FeatureNormalizer(full_train_dataset)
+    normalizer = FeatureNormalizer(raw_train_list)
     normalizer.print_stats()
-    
-    # Normalize the full train dataset
-    normalized_full_train = []
-    for i in range(len(full_train_dataset)):
-        data = full_train_dataset[i]
-        normalized_full_train.append(normalizer.transform(data))
-    
-    # Normalize the test dataset
-    normalized_test = []
-    for i in range(len(test_dataset)):
-        data = test_dataset[i]
-        normalized_test.append(normalizer.transform(data))
+
+    normalized_full_train = apply_normalization(raw_train_list, normalizer)
+    normalized_test = apply_normalization(raw_test_list, normalizer)
     
     # Split training dataset into training and validation sets
     val_size = max(1, int(len(normalized_full_train) * config['val_ratio']))
@@ -1118,7 +1382,7 @@ def main():
     sample = train_normalized[0]
     node_dim = sample.x.shape[1]
     edge_dim = sample.edge_attr.shape[1]
-    global_dim = sample.global_feature.shape[0]
+    global_dim = sample.global_feature.shape[-1]
     
     print(f"Feature dimensions: node={node_dim}, edge={edge_dim}, global={global_dim}")
     
@@ -1143,18 +1407,43 @@ def main():
         shuffle=False,
         num_workers=0
     )
+
+    print("Data loaders prepared. Initializing model and optimizer...")
     
     # Create model
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = AdvancedDeltaMLModel(
-        node_dim=node_dim,
-        edge_dim=edge_dim,
-        global_dim=global_dim,
-        hidden_dim=config['hidden_dim'],
-        n_layers=config['num_layers']
-    ).to(device)
+    if config['model_variant'] == 'simple':
+        model = SimpleDeltaMLModel(
+            node_dim=node_dim,
+            edge_dim=edge_dim,
+            global_dim=global_dim,
+            hidden_dim=config['hidden_dim'],
+        ).to(device)
+    elif config['model_variant'] == 'tre':
+        model = TREOnlyModel(
+            global_dim=global_dim,
+            hidden_dim=config['hidden_dim'],
+        ).to(device)
+    elif config['model_variant'] == 'hybrid':
+        model = HybridDeltaMLModel(
+            node_dim=node_dim,
+            edge_dim=edge_dim,
+            global_dim=global_dim,
+            hidden_dim=config['hidden_dim'],
+            num_layers=config['num_layers'],
+        ).to(device)
+    else:
+        model = AdvancedDeltaMLModel(
+            node_dim=node_dim,
+            edge_dim=edge_dim,
+            global_dim=global_dim,
+            hidden_dim=config['hidden_dim'],
+            n_layers=config['num_layers'],
+            use_residual=config['use_residual']
+        ).to(device)
     
     # Print model architecture
+    print(f"Model variant: {config['model_variant']}")
     print("Model architecture:")
     print(model)
     
@@ -1193,7 +1482,9 @@ def main():
         scheduler=scheduler,
         n_epochs=config['epochs'],
         patience=config['patience'],
-        output_dir=config['output_dir']
+        output_dir=config['output_dir'],
+        normalizer=normalizer,
+        verbose=True
     )
     
     # Add training time to timing tracker

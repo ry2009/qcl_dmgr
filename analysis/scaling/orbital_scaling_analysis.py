@@ -304,6 +304,26 @@ def analyze_scaling():
         print(f"Scaling as: {a:.6f} * N^{b:.6f} + {c:.6f}")
         print(f"This suggests an O(N^{b:.2f}) scaling")
 
+    # --- Log-Log Plot for Power-Law Scaling ---
+    plt.figure(figsize=(8,6))
+    plt.loglog(system_sizes, training_times, 'o-', label='Data')
+
+    # Fit a line in log-log space to estimate the exponent
+    log_sizes = np.log(system_sizes)
+    log_times = np.log(training_times)
+    slope, intercept = np.polyfit(log_sizes, log_times, 1)
+    plt.loglog(system_sizes, np.exp(intercept) * system_sizes**slope, '--', label=f'Fit: O(n^{slope:.2f})')
+
+    plt.xlabel('System Size (n)')
+    plt.ylabel('Training Time (s)')
+    plt.title('Log-Log Plot: Training Time Scaling')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "loglog_training_time_scaling.png"), dpi=300)
+    plt.show()
+
+    print(f"Log-log fit exponent: {slope:.2f}")
+
 def main():
     print("Starting orbital scaling analysis...")
     
