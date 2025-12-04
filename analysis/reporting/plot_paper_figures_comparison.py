@@ -34,17 +34,18 @@ PALETTE = [
 
 def plot_error_curves(ax, df_dmrg, model_curves, title):
     dmrg_sorted = df_dmrg.sort_values("low_bond_dim")
+    dmrg_curve = -dmrg_sorted["dmrg_error_mHa"]
     ax.plot(
         dmrg_sorted["low_bond_dim"],
-        dmrg_sorted["dmrg_error_mHa"],
+        dmrg_curve,
         marker="o",
         color="#1f77b4",
         label="DMRG",
     )
     for label, (bond_dims, errors, color) in model_curves:
-        ax.plot(bond_dims, errors, marker="o", color=color, label=label)
+        ax.plot(bond_dims, -errors, marker="o", color=color, label=label)
     ax.set_xlabel("Bond dimension (M)")
-    ax.set_ylabel(r"$E_{hb} - E$ (mHa)")
+    ax.set_ylabel(r"$E - E_{hb}$ (mHa)")
     ax.set_title(title)
     ax.grid(True, alpha=0.3)
 
@@ -54,14 +55,14 @@ def plot_truncation_panel(ax, models):
         color = PALETTE[idx % len(PALETTE)]
         ax.scatter(
             df["truncation_error"] * 1e4,
-            df["ml_error_mHa"],
+            -df["ml_error_mHa"],
             label=label,
             s=35,
             alpha=0.6,
             color=color,
         )
     ax.set_xlabel(r"Truncation error $\times 10^4$")
-    ax.set_ylabel(r"$E_{hb} - E_{\mathrm{ML}}$ (mHa)")
+    ax.set_ylabel(r"$E_{\mathrm{ML}} - E_{hb}$ (mHa)")
     ax.set_title("ML error vs truncation error")
     ax.grid(True, alpha=0.3)
 
